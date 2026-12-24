@@ -1,0 +1,242 @@
+# One-time probe of the hosted macOS runners. Started by hand only.
+# It belongs to the open-source project Kexat, https://github.com/quiet-node/kexat, and
+# finds out which parts of that project can be tested on these runners: a role account, a
+# daemon, a launch constraint and a restart. It does not test the installed product.
+# It checks out no code, uses no action, no token and no secret, and uploads
+# nothing. Its log is public. It does not turn FileVault on, and it does not
+# touch the password or the automatic login of the runner account.
+name: mac-runner-probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  states:
+    if: github.event.repository.visibility == 'public'
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-15, macos-26, xcode-27]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 15
+    env:
+      SPIKE_ROOT: /Library/Application Support/KexatSpike
+      SPIKE_LABEL: invalid.kexat.spike.probe
+      SPIKE_PLIST: /Library/LaunchDaemons/invalid.kexat.spike.probe.plist
+    steps:
+      - name: Stop unless the repository is public
+        timeout-minutes: 2
+        env:
+          EVENT_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          # Standard runners are free only in a public repository. The event says what the
+          # repository was when the run was started. The page, read without a login, says what
+          # it is now. Any other answer, an error included, ends the job.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" || true)
+          echo "STATE repository: private=$EVENT_PRIVATE, page without a login answers $code"
+          if [ "$EVENT_PRIVATE" != false ] || [ "$code" != 200 ]; then
+            echo "RESULT cost-guard STOP: the repository is not shown to be public"
+            exit 1
+          fi
+
+      - name: Read the states of the fresh image
+        timeout-minutes: 3
+        run: |
+          set +e
+          show() {
+            local out rc
+            out=$("$@" 2>&1); rc=$?
+            printf 'STATE [%s] exit=%s: %s\n' "$*" "$rc" "$out"
+          }
+          echo "STATE image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          show sw_vers
+          show uname -m
+          show csrutil status
+          show spctl --status
+          show sysctl -n kern.hv_support
+          show sudo fdesetup status
+          exit 0
+
+      - name: Create a role account
+        timeout-minutes: 3
+        run: |
+          set +e
+          uid=""
+          used=$(dscl . -list /Users UniqueID | awk '{print $2}'; dscl . -list /Groups PrimaryGroupID | awk '{print $2}')
+          for n in $(seq 450 499); do
+            if ! grep -qx "$n" <<<"$used"; then uid=$n; break; fi
+          done
+          if [ -z "$uid" ]; then
+            echo "RESULT role-account INCONCLUSIVE: no free number in 450 to 499"
+            exit 0
+          fi
+          echo "STATE usage text: $(sysadminctl 2>&1 | grep -i 'role account' | head -n 2)"
+          sudo sysadminctl -addUser _kxspike -fullName "Kexat spike role" -UID "$uid" -roleAccount \
+            -shell /usr/bin/false -home /var/empty
+          if [ "$(id -u _kxspike 2>/dev/null)" = "$uid" ]; then
+            echo "RESULT role-account PASS: $(id _kxspike)"
+          else
+            echo "RESULT role-account FAIL: asked for $uid, got: $(id _kxspike 2>&1)"
+          fi
+          exit 0
+
+      - name: Run a daemon as the role account, then swap in a foreign program
+        timeout-minutes: 5
+        run: |
+          set +e
+          role_uid=$(id -u _kxspike 2>/dev/null)
+          if [ -z "$role_uid" ]; then
+            echo "RESULT daemon INCONCLUSIVE: no role account"
+            echo "RESULT spawn-constraint INCONCLUSIVE: no role account"
+            exit 0
+          fi
+          work=$(mktemp -d)
+          cat >"$work/probe.c" <<'EOF'
+          #include <stdio.h>
+          #include <unistd.h>
+          int main(int argc, char **argv) {
+            FILE *f = argc > 1 ? fopen(argv[1], "w") : NULL;
+            if (f == NULL) return 1;
+            fprintf(f, "uid=%u ppid=%d\n", (unsigned)getuid(), (int)getppid());
+            return fclose(f) == 0 ? 0 : 1;
+          }
+          EOF
+          xcrun clang -O1 -o "$work/genuine" "$work/probe.c" && cp "$work/genuine" "$work/foreign" \
+            && codesign --force --sign - --identifier "$SPIKE_LABEL.genuine" "$work/genuine" \
+            && codesign --force --sign - --identifier "$SPIKE_LABEL.foreign" "$work/foreign" \
+            || { echo "RESULT daemon INCONCLUSIVE: build or signing failed"
+                 echo "RESULT spawn-constraint INCONCLUSIVE: build or signing failed"; exit 0; }
+          sudo mkdir -p "$SPIKE_ROOT/bin" "$SPIKE_ROOT/out"
+          sudo chown _kxspike "$SPIKE_ROOT/out"
+          cat >"$work/probe.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>Label</key><string>$SPIKE_LABEL</string>
+            <key>UserName</key><string>_kxspike</string>
+            <key>ProgramArguments</key>
+            <array>
+              <string>$SPIKE_ROOT/bin/probe</string>
+              <string>$SPIKE_ROOT/out/result</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>SpawnConstraint</key>
+            <dict>
+              <key>signing-identifier</key><string>$SPIKE_LABEL.genuine</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$work/probe.plist"
+          # The same daemon without the constraint, so that a problem with the constraint is not counted against the daemon.
+          sed '/<key>SpawnConstraint/,/<\/dict>/d' "$work/probe.plist" >"$work/plain.plist"
+          plutil -lint "$work/plain.plist"
+
+          # Installs one program at the daemon's path, loads the daemon, and prints what it wrote.
+          run_daemon() {
+            sudo rm -f "$SPIKE_ROOT/out/result" "$SPIKE_ROOT/bin/probe"
+            sudo install -o root -g wheel -m 0755 "$work/$1" "$SPIKE_ROOT/bin/probe"
+            sudo launchctl bootstrap system "$SPIKE_PLIST" >&2
+            echo "STATE bootstrap of the $1 program: exit=$?" >&2
+            for _ in $(seq 1 15); do
+              sudo test -s "$SPIKE_ROOT/out/result" && break
+              sleep 1
+            done
+            sudo launchctl print "system/$SPIKE_LABEL" 2>&1 \
+              | grep -E '^[[:space:]]*(state|job state|runs|last exit code|last exit reason|last terminating signal|spawn error) ' \
+              | tee "$work/print.$1" >&2
+            sudo cat "$SPIKE_ROOT/out/result" 2>/dev/null
+            sudo launchctl bootout "system/$SPIKE_LABEL" >&2
+            sleep 2
+          }
+
+          "$work/foreign" "$work/control"
+          control=$(cat "$work/control" 2>/dev/null)
+          sudo install -o root -g wheel -m 0644 "$work/plain.plist" "$SPIKE_PLIST"
+          plain=$(run_daemon genuine)
+          sudo install -o root -g wheel -m 0644 "$work/probe.plist" "$SPIKE_PLIST"
+          genuine=$(run_daemon genuine)
+          foreign=$(run_daemon foreign)
+          # Shows that a silent foreign run is not just a failed second load of the daemon.
+          again=$(run_daemon genuine)
+          echo "STATE genuine program without a constraint wrote: ${plain:-nothing}"
+          if [ "$plain" = "uid=$role_uid ppid=1" ]; then
+            echo "RESULT daemon PASS"
+          else
+            echo "RESULT daemon FAIL"
+          fi
+          # A silent foreign run counts only with a sign that the system refused the program.
+          # Python gives the search a time limit, so it cannot use up the time of the step.
+          refusal=$(sudo "$(command -v python3)" -c 'import subprocess, sys; subprocess.run(sys.argv[1:], timeout=60)' \
+              /usr/bin/log show --last 3m --style compact \
+              --predicate 'eventMessage CONTAINS "Launch Constraint Violation"' 2>/dev/null \
+            | grep 'KexatSpike/bin/probe' | grep -v 'not enforcing' | head -n 3)
+          [ -n "$refusal" ] || refusal=$(grep CODESIGNING "$work/print.foreign")
+          echo "STATE sign of a refusal: ${refusal:-none}"
+          echo "STATE foreign program started by hand wrote: ${control:-nothing}"
+          echo "STATE genuine program under launchd wrote: ${genuine:-nothing}"
+          echo "STATE foreign program under launchd wrote: ${foreign:-nothing}"
+          echo "STATE genuine program under launchd, second time, wrote: ${again:-nothing}"
+          if [ "$genuine" != "uid=$role_uid ppid=1" ] || [ "$again" != "$genuine" ] || [ -z "$control" ]; then
+            echo "RESULT spawn-constraint INCONCLUSIVE: a control did not run"
+          elif [ -n "$foreign" ]; then
+            echo "RESULT spawn-constraint FAIL: the foreign program ran"
+          elif [ -n "$refusal" ]; then
+            echo "RESULT spawn-constraint PASS: the system refused the foreign program"
+          else
+            echo "RESULT spawn-constraint INCONCLUSIVE: the foreign program wrote nothing, but no refusal was found"
+          fi
+          exit 0
+
+  restart:
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Stop unless the repository is public
+        timeout-minutes: 2
+        env:
+          EVENT_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          # Standard runners are free only in a public repository. The event says what the
+          # repository was when the run was started. The page, read without a login, says what
+          # it is now. Any other answer, an error included, ends the job.
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" || true)
+          echo "STATE repository: private=$EVENT_PRIVATE, page without a login answers $code"
+          if [ "$EVENT_PRIVATE" != false ] || [ "$code" != 200 ]; then
+            echo "RESULT cost-guard STOP: the repository is not shown to be public"
+            exit 1
+          fi
+
+      - name: Restart the machine
+        id: restart
+        timeout-minutes: 12
+        run: |
+          sysctl -n kern.bootsessionuuid | tee "$HOME/kexat-spike-boot"
+          sync
+          sudo shutdown -r now || { touch "$HOME/kexat-spike-no-restart"; exit 1; }
+          sleep 600
+          touch "$HOME/kexat-spike-no-restart"
+
+      - name: See whether the job came back
+        if: always() && steps.restart.outcome != 'skipped'
+        timeout-minutes: 3
+        run: |
+          before=$(cat "$HOME/kexat-spike-boot" 2>/dev/null || true)
+          after=$(sysctl -n kern.bootsessionuuid)
+          echo "STATE boot session before: ${before:-no record}"
+          echo "STATE boot session after: $after"
+          if [ -n "$before" ] && [ "$before" != "$after" ]; then
+            echo "RESULT restart PASS: the job continued after a restart"
+          elif [ -z "$before" ] || [ -e "$HOME/kexat-spike-no-restart" ]; then
+            echo "RESULT restart INCONCLUSIVE: the restart command failed, or the machine did not restart in 600 seconds"
+          else
+            echo "RESULT restart FAIL: the job ended while the machine was going down"
+          fi
